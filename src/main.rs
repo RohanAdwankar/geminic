@@ -35,9 +35,9 @@ struct Cli {
     #[arg(long)]
     chrome_path: Option<PathBuf>,
 
-    /// Run Chrome without showing a visible window.
+    /// Show a visible Chrome window instead of running in the background.
     #[arg(long)]
-    headless: bool,
+    show_browser: bool,
 
     /// Keep the browser open after printing the response.
     #[arg(long)]
@@ -76,7 +76,7 @@ fn run() -> Result<()> {
     let automation_profile = clone_profile_for_automation(&user_data_dir, &cli.profile)?;
     let profile_arg = format!("--profile-directory={}", cli.profile);
     let launch_options = LaunchOptionsBuilder::default()
-        .headless(cli.headless)
+        .headless(!cli.show_browser)
         .idle_browser_timeout(Duration::from_secs(cli.timeout_secs + 30))
         .path(chrome_path)
         .user_data_dir(Some(automation_profile.path().to_path_buf()))
@@ -95,8 +95,11 @@ fn run() -> Result<()> {
     wait_for_ready(&tab, Duration::from_secs(30))?;
     submit_prompt(&tab, &prompt)?;
 
-    let answer = wait_for_response(&tab, Duration::from_secs(cli.timeout_secs))?;
-    println!("{answer}");
+    wait_for_response(&tab, Duration::from_secs(cli.timeout_secs))?;
+
+    if !cli.keep_open {
+        println!();
+    }
 
     if cli.keep_open {
         loop {
@@ -189,9 +192,12 @@ function() {
     Ok(())
 }
 
-fn wait_for_response(tab: &headless_chrome::Tab, timeout: Duration) -> Result<String> {
+fn wait_for_response(tab: &headless_chrome::Tab, timeout: Duration) -> Result<()> {
+    use std::io::{self, Write};
+
     let deadline = Instant::now() + timeout;
     let mut last_text = String::new();
+    let mut saw_output = false;
 
     while Instant::now() < deadline {
         let state = eval_json(
@@ -225,8 +231,17 @@ fn wait_for_response(tab: &headless_chrome::Tab, timeout: Duration) -> Result<St
             .unwrap_or(false);
 
         if !latest.is_empty() {
+            if latest != last_text {
+                let suffix = latest.strip_prefix(&last_text).unwrap_or(&latest);
+                if !suffix.is_empty() {
+                    print!("{suffix}");
+                    io::stdout().flush().context("failed to flush stdout")?;
+                    saw_output = true;
+                }
+            }
+
             if latest == last_text && !stop_visible {
-                return Ok(latest);
+                return Ok(());
             }
             last_text = latest;
         }
@@ -234,8 +249,8 @@ fn wait_for_response(tab: &headless_chrome::Tab, timeout: Duration) -> Result<St
         thread::sleep(POLL_INTERVAL);
     }
 
-    if !last_text.is_empty() {
-        return Ok(last_text);
+    if saw_output {
+        return Ok(());
     }
 
     bail!("timed out waiting for a Gemini response")
